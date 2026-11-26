@@ -33,7 +33,37 @@ import requests
 SCRIBE_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 
 
-def load_api_key() -> str:
+def load_config() -> dict:
+    """Load endpoint config from env.json at the repo root (single source of truth
+    for API addresses and keys). Falls back to the legacy native ElevenLabs setup
+    (ELEVENLABS_API_KEY from .env / environment) when env.json is absent.
+
+    Returns a dict: {"url", "api_key", "model", "style", "timeout_s"} where style is
+    "kodikrouter" (OpenAI-compatible /audio/transcriptions, Bearer auth) or
+    "elevenlabs" (native xi-api-key endpoint).
+    """
+    cfg = None
+    for env_json in [
+        Path(__file__).resolve().parent.parent.parent / "env.json",   # shared config, repo parent
+        Path(__file__).resolve().parent.parent / "env.json",          # legacy config, repo root
+    ]:
+        if env_json.exists():
+            data = json.loads(env_json.read_text())
+            services = data.get("services", data)  # new format: {"services": {...}}; legacy: flat map
+            defaults = data.get("defaults", {})
+            name = defaults.get("transcription", next(iter(services)))
+            cfg = services[name]
+            break
+    if cfg is not None:
+        return {
+            "url": cfg["url"],
+            "api_key": cfg["api_key"],
+            "model": cfg.get("model", "scribe_v1"),
+            "style": cfg.get("provider", "elevenlabs"),
+            "timeout_s": cfg.get("timeout_s", 1800),
+        }
+
+    # Legacy fallback: native ElevenLabs endpoint + key from .env / env var.
     for candidate in [Path(__file__).resolve().parent.parent / ".env", Path(".env")]:
         if candidate.exists():
             for line in candidate.read_text().splitlines():
@@ -42,11 +72,40 @@ def load_api_key() -> str:
                     continue
                 k, v = line.split("=", 1)
                 if k.strip() == "ELEVENLABS_API_KEY":
-                    return v.strip().strip('"').strip("'")
+                    return {"url": SCRIBE_URL, "api_key": v.strip().strip('"').strip("'"),
+                            "model": "scribe_v1", "style": "elevenlabs", "timeout_s": 1800}
     v = os.environ.get("ELEVENLABS_API_KEY", "")
     if not v:
-        sys.exit("ELEVENLABS_API_KEY not found in .env or environment")
-    return v
+        sys.exit("config not found: no env.json and no ELEVENLABS_API_KEY in .env or environment")
+    return {"url": SCRIBE_URL, "api_key": v, "model": "scribe_v1",
+            "style": "elevenlabs", "timeout_s": 1800}
+
+
+# Back-compat alias for transcribe_batch.py and any external callers.
+def load_api_key() -> str:
+    return load_config()["api_key"]
+
+
+def normalize_response(payload: dict) -> dict:
+    """Normalize an OpenAI-compatible (kodikrouter) response to the Scribe shape
+    the rest of the pipeline expects: a top-level "words" list with
+    start/end/text (and optional speaker) per word."""
+    if "words" in payload:
+        return payload
+    words: list[dict] = []
+    for seg in payload.get("segments", []):
+        seg_words = seg.get("words")
+        if seg_words:
+            words.extend(seg_words)
+            continue
+        # Coarse fallback: one token per segment word, all stamped at segment start.
+        for tok in (seg.get("text") or "").split():
+            words.append({"text": tok, "start": seg.get("start", 0.0),
+                          "end": seg.get("end", seg.get("start", 0.0)),
+                          "speaker": seg.get("speaker")})
+    out = dict(payload)
+    out["words"] = words
+    return out
 
 
 def count_audio_tracks(video_path: Path) -> int:
@@ -83,34 +142,44 @@ def extract_audio(video_path: Path, dest: Path, audio_track: int = 0) -> None:
 
 def call_scribe(
     audio_path: Path,
-    api_key: str,
+    config: dict,
     language: str | None = None,
     num_speakers: int | None = None,
 ) -> dict:
-    data: dict[str, str] = {
-        "model_id": "scribe_v1",
-        "diarize": "true",
-        "tag_audio_events": "true",
-        "timestamps_granularity": "word",
-    }
-    if language:
-        data["language_code"] = language
-    if num_speakers:
-        data["num_speakers"] = str(num_speakers)
+    style = config["style"]
+    if style == "kodikrouter":
+        # OpenAI-compatible /audio/transcriptions endpoint, Bearer auth.
+        data: dict[str, str] = {"model": config["model"], "response_format": "verbose_json"}
+        if language:
+            data["language"] = language
+        headers = {"Authorization": f"Bearer {config['api_key']}"}
+    else:
+        # Native ElevenLabs endpoint, xi-api-key auth.
+        data = {
+            "model_id": config["model"],
+            "diarize": "true",
+            "tag_audio_events": "true",
+            "timestamps_granularity": "word",
+        }
+        if language:
+            data["language_code"] = language
+        if num_speakers:
+            data["num_speakers"] = str(num_speakers)
+        headers = {"xi-api-key": config["api_key"]}
 
     with open(audio_path, "rb") as f:
         resp = requests.post(
-            SCRIBE_URL,
-            headers={"xi-api-key": api_key},
+            config["url"],
+            headers=headers,
             files={"file": (audio_path.name, f, "audio/wav")},
             data=data,
-            timeout=1800,
+            timeout=config.get("timeout_s", 1800),
         )
 
     if resp.status_code != 200:
         raise RuntimeError(f"Scribe returned {resp.status_code}: {resp.text[:500]}")
 
-    return resp.json()
+    return normalize_response(resp.json())
 
 
 def transcript_path(edit_dir: Path, video: Path, audio_track: int = 0) -> Path:
@@ -128,7 +197,7 @@ def transcript_path(edit_dir: Path, video: Path, audio_track: int = 0) -> Path:
 def transcribe_one(
     video: Path,
     edit_dir: Path,
-    api_key: str,
+    config: dict,
     language: str | None = None,
     num_speakers: int | None = None,
     verbose: bool = True,
@@ -175,7 +244,7 @@ def transcribe_one(
         size_mb = audio.stat().st_size / (1024 * 1024)
         if verbose:
             print(f"  uploading {video.stem}.wav ({size_mb:.1f} MB)", flush=True)
-        payload = call_scribe(audio, api_key, language, num_speakers)
+        payload = call_scribe(audio, config, language, num_speakers)
 
     out_path.write_text(json.dumps(payload, indent=2))
     dt = time.time() - t0
@@ -225,12 +294,12 @@ def main() -> None:
         sys.exit(f"video not found: {video}")
 
     edit_dir = (args.edit_dir or (video.parent / "edit")).resolve()
-    api_key = load_api_key()
+    config = load_config()
 
     transcribe_one(
         video=video,
         edit_dir=edit_dir,
-        api_key=api_key,
+        config=config,
         language=args.language,
         num_speakers=args.num_speakers,
         audio_track=args.audio_track,
